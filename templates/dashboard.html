@@ -16,7 +16,7 @@
 <div class="banner banner-info">
   Cloudflare isn't connected — running in <strong>notification-only mode</strong>:
   IP changes are still detected and announced via Discord/email, but no DNS
-  records are updated. Add your API token and Zone ID in
+  records are updated. Add a domain in
   <a href="{{ url_for('settings') }}">Settings</a> to manage DNS too.
 </div>
 {% endif %}
@@ -24,7 +24,7 @@
 <div id="cf-error-banner" class="banner banner-error" {% if state.cloudflare_auth_ok and not state.cloudflare_error %}hidden{% endif %}>
   <strong>Cloudflare problem:</strong>
   <span id="cf-error-text">{{ state.cloudflare_error or '' }}</span>
-  — fix your token in <a href="{{ url_for('settings') }}">Settings</a>; the service will recover automatically.
+  — check the token in <a href="{{ url_for('settings') }}">Settings</a>; the service will recover automatically.
 </div>
 
 <div id="ip-error-banner" class="banner banner-error" {% if not state.alerts.get('ip_lookup') %}hidden{% endif %}>
@@ -57,9 +57,12 @@
 
 <section class="card">
   <h2>Tracked records</h2>
-  {% if state.records %}
-  <ul class="record-status-list" id="record-status-list">
-    {% for rid, rec in state.records.items() %}
+  {% for domain in tracked_domains %}
+  {% if tracked_domains|length > 1 %}
+  <h3 class="domain-heading">{{ domain.name }}</h3>
+  {% endif %}
+  <ul class="record-status-list">
+    {% for rec in domain.records %}
     <li>
       <span class="badge badge-type badge-{{ rec.type }}">{{ rec.type }}</span>
       <span class="mono">{{ rec.name }}</span>
@@ -73,7 +76,7 @@
     <p>No records are being auto-updated yet.</p>
     <a class="btn btn-secondary" href="{{ url_for('records') }}">Choose records to track</a>
   </div>
-  {% endif %}
+  {% endfor %}
 </section>
 
 <section class="card" id="ip-history">

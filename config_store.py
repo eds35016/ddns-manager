@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import stat
 import string
 import threading
@@ -27,6 +28,8 @@ log = logging.getLogger(__name__)
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.environ.get("DDNS_CONFIG", os.path.join(_BASE_DIR, "config.json"))
 STATE_PATH = os.environ.get("DDNS_STATE", os.path.join(_BASE_DIR, "state.json"))
+# The config as it was before it was upgraded to multiple domains.
+BACKUP_PATH = CONFIG_PATH + ".single-domain.bak"
 
 DEFAULT_CONFIG = {
     "admin_username": "admin",
@@ -35,11 +38,10 @@ DEFAULT_CONFIG = {
     "bind_host": "0.0.0.0",
     "bind_port": 8080,
     "poll_interval_seconds": 300,
+    # Shared by every domain that doesn't have a token of its own.
     "cloudflare_api_token": "",
-    "cloudflare_zone_id": "",
-    # DNS record IDs (Cloudflare-assigned) the poller keeps updated with the
-    # current public IP. Only A/AAAA records belong here.
-    "ddns_tracked_record_ids": [],
+    # Managed domains, in display order — see zones.py for the entries.
+    "cloudflare_zones": [],
     "discord_webhook_urls": [],
     "smtp": {
         "host": "",
@@ -77,8 +79,8 @@ DEFAULT_CONFIG = {
 }
 
 # Keys whose values must never be echoed back to the browser or logs.
-SECRET_KEYS = {"cloudflare_api_token", "discord_webhook_urls", "session_secret",
-               "admin_password_hash"}
+SECRET_KEYS = {"cloudflare_api_token", "cloudflare_zones",
+               "discord_webhook_urls", "session_secret", "admin_password_hash"}
 
 _lock = threading.Lock()
 _config = None
@@ -93,8 +95,9 @@ _state = {
     "cloudflare_error": None,
     "records": {},  # record_id -> {name, type, status, message, ts}
     "notify": {"discord": None, "email": None},
-    # Active service problems, kind -> message ("ip_lookup", "cloudflare").
-    # Used to alert once on failure and once on recovery, not every cycle.
+    # Active service problems, kind -> message ("ip_lookup", and
+    # "cloudflare:<zone id>" per domain). Used to alert once on failure and
+    # once on recovery, not every cycle.
     "alerts": {},
     # Scheduled summary bookkeeping: when one was last sent, when the next
     # is due, and a fingerprint of the schedule settings that produced
@@ -167,6 +170,39 @@ def _migrate_webhooks(cfg):
     return cfg
 
 
+def _migrate_zones(cfg):
+    """Older configs managed exactly one domain: a zone ID plus a flat list
+    of tracked record IDs. Turn that into the first entry of
+    cloudflare_zones, keeping its tracked records; its token simply stays on
+    as the shared one. Returns True if the config was in the old shape."""
+    if "cloudflare_zone_id" not in cfg:
+        return False
+    zone_id = cfg.pop("cloudflare_zone_id")
+    tracked = cfg.pop("ddns_tracked_record_ids", [])
+    zones = cfg.setdefault("cloudflare_zones", [])
+    if zone_id and all(z["id"] != zone_id for z in zones):
+        zones.append({"id": zone_id, "name": "", "api_token": "",
+                      "tracked_record_ids": tracked})
+    return True
+
+
+def _backup_config():
+    """Keep the pre-upgrade file so going back to an older version is one
+    copy away. Never overwrites an earlier backup."""
+    if os.path.exists(BACKUP_PATH):
+        return True
+    try:
+        shutil.copyfile(CONFIG_PATH, BACKUP_PATH + ".tmp")
+        if os.name == "posix":
+            os.chmod(BACKUP_PATH + ".tmp", stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(BACKUP_PATH + ".tmp", BACKUP_PATH)
+        return True
+    except OSError as exc:
+        log.warning("Could not back up the config before upgrading it; "
+                    "the file stays in its old format for now: %s", exc)
+        return False
+
+
 def load_config():
     """Load config.json, creating it with generated credentials on first run.
 
@@ -176,17 +212,22 @@ def load_config():
     """
     global _config
     generated_password = None
+    changed = False
     with _lock:
         if os.path.exists(CONFIG_PATH):
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                _config = _merge_defaults(
-                    _migrate_channel_flags(_migrate_notify_flags(json.load(f))),
-                    DEFAULT_CONFIG)
+                saved = json.load(f)
+            if _migrate_zones(saved) and _backup_config():
+                log.info("Config upgraded to multiple domains; the previous "
+                         "version was kept as %s", BACKUP_PATH)
+                changed = True
+            _config = _merge_defaults(
+                _migrate_channel_flags(_migrate_notify_flags(saved)),
+                DEFAULT_CONFIG)
         else:
             _config = copy.deepcopy(DEFAULT_CONFIG)
         _migrate_webhooks(_config)
 
-        changed = False
         if not _config["admin_password_hash"]:
             generated_password = _generate_password()
             _config["admin_password_hash"] = generate_password_hash(generated_password)
@@ -221,6 +262,16 @@ def update_config(changes):
         return copy.deepcopy(_config)
 
 
+def edit_zones(edit):
+    """Run edit(zones) on the managed domains, persist them, and return
+    whatever edit returned. The whole read-modify-write holds the lock, so
+    toggling a record in one request can't undo a domain added in another."""
+    with _lock:
+        result = edit(_config["cloudflare_zones"])
+        _atomic_write(CONFIG_PATH, _config, private=True)
+        return result
+
+
 def load_state():
     global _state
     with _state_lock:
@@ -229,6 +280,10 @@ def load_state():
                 with open(STATE_PATH, "r", encoding="utf-8") as f:
                     saved = json.load(f)
                 _state.update(saved)
+                # Older versions had one Cloudflare alert for everything. If
+                # that problem is still there, the first check raises it
+                # again for the domain it belongs to.
+                _state["alerts"].pop("cloudflare", None)
             except (json.JSONDecodeError, OSError) as exc:
                 log.warning("Could not read state file, starting fresh: %s", exc)
         return copy.deepcopy(_state)

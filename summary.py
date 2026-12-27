@@ -15,6 +15,7 @@ import datetime
 import time
 
 import ip_history
+import zones
 
 # Import time == process start; used for the proof-of-life uptime line.
 SERVICE_STARTED_TS = time.time()
@@ -228,9 +229,12 @@ def build_message(config, state, since_ts, now_ts, next_ts=None):
     lines.append("**Status**")
     lines.append(f"IPv4: {state.get('last_ipv4') or 'not detected'}")
     lines.append(f"IPv6: {state.get('last_ipv6') or 'not detected'}")
-    if config.get("cloudflare_api_token") and config.get("cloudflare_zone_id"):
-        tracked = len(config.get("ddns_tracked_record_ids", []))
-        lines.append(f"DNS records kept updated: {tracked}")
+    if zones.connected(config):
+        line = f"DNS records kept updated: {zones.tracked_count(config)}"
+        tracking = zones.tracking(config)
+        if len(tracking) > 1:
+            line += f" across {len(tracking)} domains"
+        lines.append(line)
     else:
         lines.append("Mode: notification-only (no Cloudflare records managed)")
     if state.get("last_check_ts"):
@@ -238,7 +242,9 @@ def build_message(config, state, since_ts, now_ts, next_ts=None):
     lines.append(f"Service uptime: {_fmt_duration(now_ts - SERVICE_STARTED_TS)}")
     for kind, message in (state.get("alerts") or {}).items():
         if message:
-            lines.append(f"⚠️ Active problem ({kind}): {message}")
+            zone = zones.find(config, kind.partition(":")[2])
+            what = f"cloudflare, {zones.label(zone)}" if zone else kind
+            lines.append(f"⚠️ Active problem ({what}): {message}")
     if next_ts:
         lines.append(f"Next summary: {_fmt(next_ts)}")
     return "\n".join(lines)

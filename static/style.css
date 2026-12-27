@@ -215,6 +215,7 @@ input[type="email"], input[type="search"], input[type="time"], select, textarea 
   width: 100%;
 }
 textarea { min-height: 0; resize: vertical; }
+input:disabled { background: var(--surface-2); color: var(--text-muted); }
 input:focus-visible, select:focus-visible, textarea:focus-visible {
   border-color: var(--accent); box-shadow: var(--focus-ring); outline: none;
 }
@@ -250,6 +251,20 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
   display: flex; flex-direction: column; gap: var(--sp-3);
   margin-bottom: var(--sp-3);
 }
+
+/* Managed domains (Settings) */
+.domain-list { list-style: none; margin: 0; padding: 0; }
+.domain-list li {
+  display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap;
+  padding: var(--sp-2) 0; border-bottom: 1px solid var(--border);
+}
+.domain-list li:last-child { border-bottom: none; padding-bottom: 0; }
+.domain-info { flex: 1 1 220px; min-width: 0; }
+.domain-name { font-weight: 600; color: var(--text); text-decoration: none; }
+.domain-name:hover { color: var(--accent); }
+.domain-id { display: block; font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.domain-actions { display: inline-flex; }
+.domain-actions form { margin: 0; }
 
 .webhook-list { list-style: none; margin: 0 0 var(--sp-3); padding: 0; }
 .webhook-list li {
@@ -327,6 +342,10 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
   box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
 }
 
+/* Domain switcher (DNS Records) */
+.domain-tabs { flex-wrap: wrap; margin-bottom: var(--sp-4); }
+.domain-tabs a { padding: .45em 1em; }
+
 .history-table { width: 100%; border-collapse: collapse; }
 .history-table th, .history-table td {
   text-align: left; padding: var(--sp-2) var(--sp-3);
@@ -393,6 +412,8 @@ input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--accent);
 
 /* -------------------------- dashboard lists ------------------------------ */
 
+.domain-heading { margin-bottom: 0; text-transform: none; letter-spacing: 0; }
+h2 + .domain-heading { margin-top: 0; }
 .record-status-list { list-style: none; margin: 0; padding: 0; }
 .record-status-list li {
   display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;

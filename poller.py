@@ -1,7 +1,7 @@
 """DDNS poller: detect public IP changes, update tracked Cloudflare records,
 notify via Discord webhook and email.
 
-Cloudflare is optional: with no API token/zone/tracked records configured the
+Cloudflare is optional: with no API token/domain/tracked records configured the
 service runs in notification-only mode — IP changes still trigger Discord and
 email alerts, they just don't update any DNS records.
 
@@ -24,6 +24,7 @@ import cloudflare_client as cf
 import config_store
 import ip_history
 import summary
+import zones
 
 log = logging.getLogger(__name__)
 
@@ -37,9 +38,14 @@ IPV6_SOURCES = ["https://api6.ipify.org", "https://ipv6.icanhazip.com"]
 
 DISCORD_MESSAGE_LIMIT = 2000
 
-# After a Cloudflare API failure the fast path can't know what state the
-# records were left in, so the next cycle does a full reconcile.
+# Set when something other than the public IP changed (startup, settings,
+# tracked records): the next cycle compares every tracked record.
 _needs_reconcile = True
+
+# Domains whose last check failed. The fast path can't know what state their
+# records were left in, so each cycle checks them again — and only them: one
+# broken domain never causes the healthy ones to be re-checked or re-announced.
+_retry_zone_ids = set()
 
 
 def request_reconcile():
@@ -114,8 +120,13 @@ def build_notification_message(old_ipv4, new_ipv4, old_ipv6, new_ipv6, results):
     """One shared summary for both channels so they never disagree.
 
     An empty results list means notify-only mode (no Cloudflare records
-    tracked) — the message then carries just the IP change itself."""
-    lines = ["**Public IP address change detected**"]
+    tracked) — the message then carries just the IP change itself. Without an
+    IP change, records were only caught up with the current address (just
+    tracked, or their domain is reachable again)."""
+    changed = (new_ipv4 and old_ipv4 != new_ipv4) or \
+              (new_ipv6 and old_ipv6 != new_ipv6)
+    lines = ["**Public IP address change detected**" if changed or not results
+             else "**DNS records updated to the current IP address**"]
     if new_ipv4 and old_ipv4 != new_ipv4:
         lines.append(f"IPv4: {old_ipv4 or 'unknown'} → {new_ipv4}")
     if new_ipv6 and old_ipv6 != new_ipv6:
@@ -215,26 +226,45 @@ def _notify(config, message, subject="DDNS: public IP change detected",
     return status
 
 
-ALERT_DESCRIPTIONS = {
-    "ip_lookup": "public IP lookup",
-    "cloudflare": "Cloudflare API access",
-}
+IP_LOOKUP = "ip_lookup"
+_ZONE_ALERT_PREFIX = "cloudflare:"
 
 
-def _set_alert(config, kind, message):
-    """Raise a service-problem alert. Notifies only on the transition from
-    healthy to failing, so a persistent outage alerts once, not every cycle."""
-    state = config_store.get_state()
-    already_active = state.get("alerts", {}).get(kind)
-    config_store.update_state({"alerts": {kind: message}})
+def _zone_alert(zone):
+    """Every domain has its own alert, so a domain that has been failing for
+    days can't mask a new problem with another one."""
+    return _ZONE_ALERT_PREFIX + zone["id"]
+
+
+def _describe_alert(config, kind):
+    if kind == IP_LOOKUP:
+        return "public IP lookup"
+    zone = zones.find(config, kind[len(_ZONE_ALERT_PREFIX):])
+    return f"Cloudflare API access for {zones.label(zone)}"
+
+
+def _raise_alerts(config, problems):
+    """Raise service-problem alerts ({kind: message}). Notifies only on the
+    transition from healthy to failing, so a persistent outage alerts once,
+    not every cycle. Whatever starts failing in the same cycle shares one
+    notification: an expired token takes down all of its domains at once."""
+    active = config_store.get_state().get("alerts", {})
+    new = [kind for kind in problems if not active.get(kind)]
+    config_store.update_state({"alerts": problems})
     channels = _channels_for(config, "notify_on_errors")
-    if already_active or not any(channels.values()):
+    if not new or not any(channels.values()):
         return
-    log.warning("Service problem (%s): %s", kind, message)
+    for kind in new:
+        log.warning("Service problem (%s): %s", kind, problems[kind])
+    if len(new) == 1:
+        problem = (f"{_describe_alert(config, new[0])} is failing.\n"
+                   f"{problems[new[0]]}")
+    else:
+        problem = "\n".join(["several things are failing:"] + [
+            f"• {_describe_alert(config, k)}: {problems[k]}" for k in new])
     notify_status = _notify(
         config,
-        f"⚠️ **DDNS service problem** — {ALERT_DESCRIPTIONS[kind]} is failing.\n"
-        f"{message}\n"
+        f"⚠️ **DDNS service problem** — {problem}\n"
         f"The service keeps retrying every cycle; you'll get a recovery "
         f"notice when it clears.",
         subject="DDNS: service problem detected",
@@ -243,34 +273,61 @@ def _set_alert(config, kind, message):
     config_store.update_state({"notify": notify_status})
 
 
-def _clear_alert(config, kind):
-    """Clear an alert; notify on the transition back to healthy."""
-    state = config_store.get_state()
-    was_active = state.get("alerts", {}).get(kind)
-    if not was_active:
+def _clear_alerts(config, kinds):
+    """Clear alerts; notify on the transition back to healthy."""
+    active = config_store.get_state().get("alerts", {})
+    recovered = [kind for kind in kinds if active.get(kind)]
+    if not recovered:
         return
-    config_store.update_state({"alerts": {kind: None}})
+    config_store.update_state({"alerts": {kind: None for kind in recovered}})
     channels = _channels_for(config, "notify_on_errors")
     if not any(channels.values()):
         return
-    log.info("Service problem resolved (%s)", kind)
+    log.info("Service problem resolved (%s)", ", ".join(recovered))
+    if len(recovered) == 1:
+        news = f"{_describe_alert(config, recovered[0])} is working again."
+    else:
+        news = "\n".join(["working again:"] + [
+            f"• {_describe_alert(config, k)}" for k in recovered])
     notify_status = _notify(
-        config,
-        f"✅ **DDNS service recovered** — {ALERT_DESCRIPTIONS[kind]} is working again.",
+        config, f"✅ **DDNS service recovered** — {news}",
         subject="DDNS: service recovered",
         channels=channels,
     )
     config_store.update_state({"notify": notify_status})
 
 
-def _update_tracked_records(config, tracked, ipv4, ipv6):
-    """PATCH each tracked record to the current IP. Returns per-record results
-    and updates per-record state as it goes."""
-    results = []
-    token, zone = config["cloudflare_api_token"], config["cloudflare_zone_id"]
+def _report_zones(config, tracking, checked, failures):
+    """Bring the per-domain alerts and the dashboard's Cloudflare banner in
+    line with this cycle. failures maps zone ID -> CloudflareError and covers
+    every failing domain, since those are checked each cycle."""
+    # Domains that were removed, or have nothing tracked any more, just stop
+    # being a problem — that's not a recovery worth announcing.
+    known = {_zone_alert(z) for z in tracking}
+    stale = [kind for kind, message in config_store.get_state()["alerts"].items()
+             if message and kind.startswith(_ZONE_ALERT_PREFIX)
+             and kind not in known]
+    config_store.update_state({
+        "alerts": {kind: None for kind in stale},
+        "cloudflare_auth_ok": not any(e.is_auth_error for e in failures.values()),
+        "cloudflare_error": "; ".join(
+            f"{zones.label(z)}: {failures[z['id']].message}"
+            for z in tracking if z["id"] in failures) or None,
+    })
+    _clear_alerts(config, [_zone_alert(z) for z in checked
+                           if z["id"] not in failures])
+    _raise_alerts(config, {_zone_alert(z): failures[z["id"]].message
+                           for z in checked if z["id"] in failures})
+
+
+def _update_records(config, zone, records, ipv4, ipv6, results):
+    """PATCH each of a domain's records to the current IP. Appends per-record
+    results and updates per-record state as it goes; an auth error is raised,
+    since the domain's remaining records would only hit it too."""
+    token = zones.token_for(config, zone)
     now = time.time()
 
-    for record in tracked:
+    for record in records:
         target_ip = ipv4 if record["type"] == "A" else ipv6
         rid, name, rtype = record["id"], record["name"], record["type"]
         if not target_ip:
@@ -278,13 +335,8 @@ def _update_tracked_records(config, tracked, ipv4, ipv6):
                             "ok": False,
                             "message": f"no public IPv{4 if rtype == 'A' else 6} address detected"})
             continue
-        if record.get("content") == target_ip:
-            config_store.update_state({"records": {rid: {
-                "name": name, "type": rtype, "status": "ok",
-                "message": "already up to date", "ts": now}}})
-            continue
         try:
-            cf.patch_dns_record_content(token, zone, rid, target_ip)
+            cf.patch_dns_record_content(token, zone["id"], rid, target_ip)
             results.append({"id": rid, "name": name, "type": rtype,
                             "ip": target_ip, "ok": True, "message": "updated"})
             config_store.update_state({"records": {rid: {
@@ -299,40 +351,79 @@ def _update_tracked_records(config, tracked, ipv4, ipv6):
                 "message": exc.message, "ts": now}}})
             if exc.is_auth_error:
                 raise
-    return results
+
+
+def _check_zone(config, zone, ipv4, ipv6):
+    """Compare one domain's tracked records with the current IP and update
+    the ones that differ. Returns (results, error): the per-record results,
+    and the CloudflareError that stopped the check, if any."""
+    results = []
+    try:
+        records = cf.list_dns_records(zones.token_for(config, zone), zone["id"])
+        zones.ensure_name(config, zone, records)
+        tracked = [r for r in records if r["id"] in zone["tracked_record_ids"]
+                   and r["type"] in ("A", "AAAA")]
+        # Only touch records whose content actually differs.
+        outdated = [r for r in tracked
+                    if r.get("content") != (ipv4 if r["type"] == "A" else ipv6)]
+        _note_current(r for r in tracked if r not in outdated)
+        _update_records(config, zone, outdated, ipv4, ipv6, results)
+    except cf.CloudflareError as exc:
+        log.error("Cloudflare check failed for %s: %s",
+                  zones.label(zone), exc.message)
+        return results, exc
+    return results, None
+
+
+def _note_current(records):
+    """Put records that needed no update on the dashboard too, unless what it
+    says about them already holds."""
+    listed = config_store.get_state().get("records", {})
+    now = time.time()
+    for r in records:
+        if listed.get(r["id"], {}).get("message") not in (
+                "already up to date", f"updated to {r['content']}"):
+            config_store.update_state({"records": {r["id"]: {
+                "name": r["name"], "type": r["type"], "status": "ok",
+                "message": "already up to date", "ts": now}}})
 
 
 def run_check_cycle(force_reconcile=False):
     """One full check/update/notify cycle. Never raises."""
-    global _needs_reconcile
+    global _needs_reconcile, _retry_zone_ids
+    # Taken before the config is read: a request that comes in while this
+    # cycle runs stays pending for the next one.
+    reconcile = force_reconcile or _needs_reconcile
+    _needs_reconcile = False
     config = config_store.get_config()
     state = config_store.get_state()
     now = time.time()
 
     ipv4, ipv6 = get_public_ips()
     if not ipv4 and not ipv6:
+        _needs_reconcile = _needs_reconcile or reconcile
         config_store.update_state({"last_check_ts": now})
-        _set_alert(config, "ip_lookup",
-                   "Could not determine the public IP address from any lookup "
-                   "service — the internet connection may be down.")
+        _raise_alerts(config, {
+            IP_LOOKUP: "Could not determine the public IP address from any "
+                       "lookup service — the internet connection may be down."})
         return
-    _clear_alert(config, "ip_lookup")
+    _clear_alerts(config, [IP_LOOKUP])
     ip_history.record_check(ipv4, ipv6, now)
 
     old_ipv4, old_ipv6 = state.get("last_ipv4"), state.get("last_ipv6")
     ip_changed = (ipv4 and ipv4 != old_ipv4) or (ipv6 and ipv6 != old_ipv6)
-    reconcile = force_reconcile or _needs_reconcile
+    tracking = zones.tracking(config)
+    to_check = tracking if ip_changed or reconcile else \
+        [z for z in tracking if z["id"] in _retry_zone_ids]
 
-    if not ip_changed and not reconcile:
+    if not ip_changed and not reconcile and not to_check:
         config_store.update_state({
             "last_check_ts": now, "last_ipv4": ipv4 or old_ipv4,
             "last_ipv6": ipv6 or old_ipv6,
         })
         return
 
-    tracked_ids = set(config.get("ddns_tracked_record_ids", []))
-    if not tracked_ids or not config.get("cloudflare_api_token") \
-            or not config.get("cloudflare_zone_id"):
+    if not tracking:
         # Notify-only mode: no Cloudflare records to update, but IP changes
         # are still announced. A first-ever sighting (no stored previous IP)
         # sets the baseline silently rather than alerting "unknown → X".
@@ -344,9 +435,12 @@ def run_check_cycle(force_reconcile=False):
         if changed:
             updates["last_change_ts"] = now
         config_store.update_state(updates)
-        # _needs_reconcile stays True on purpose: if Cloudflare gets
-        # configured later, the next cycle then reconciles records right
-        # away instead of waiting for the next IP change.
+        _retry_zone_ids = set()
+        _report_zones(config, [], [], {})
+        # Stays pending on purpose: if Cloudflare gets configured later, the
+        # next cycle then reconciles records right away instead of waiting
+        # for the next IP change.
+        _needs_reconcile = True
         if changed:
             log.info("IP change detected (v4: %s → %s, v6: %s → %s); "
                      "no Cloudflare records tracked — notifying only",
@@ -361,71 +455,50 @@ def run_check_cycle(force_reconcile=False):
                     {"notify": _notify(config, message, channels=channels)})
         return
 
-    try:
-        all_records = cf.list_dns_records(
-            config["cloudflare_api_token"], config["cloudflare_zone_id"])
-        config_store.update_state({"cloudflare_auth_ok": True,
-                                   "cloudflare_error": None})
-        _clear_alert(config, "cloudflare")
-    except cf.CloudflareError as exc:
-        log.error("Cloudflare list failed: %s", exc.message)
-        _needs_reconcile = True
-        config_store.update_state({
-            "last_check_ts": now,
-            "cloudflare_auth_ok": not exc.is_auth_error,
-            "cloudflare_error": exc.message,
-        })
-        _set_alert(config, "cloudflare", exc.message)
+    results, failures = [], {}
+    for zone in to_check:
+        zone_results, error = _check_zone(config, zone, ipv4, ipv6)
+        results += zone_results
+        if error:
+            failures[zone["id"]] = error
+    _retry_zone_ids = set(failures)
+    _report_zones(config, tracking, to_check, failures)
+
+    if not results:
+        updates = {"last_check_ts": now}
+        # With Cloudflare out of reach for every domain, keep the old IP as
+        # the baseline: the change is announced once it can be acted on.
+        if len(failures) < len(to_check):
+            updates.update(last_ipv4=ipv4, last_ipv6=ipv6)
+        config_store.update_state(updates)
         return
 
-    tracked = [r for r in all_records
-               if r["id"] in tracked_ids and r["type"] in ("A", "AAAA")]
-
-    # Reconcile mode: only touch records whose content actually differs.
-    needs_update = [r for r in tracked
-                    if r.get("content") != (ipv4 if r["type"] == "A" else ipv6)]
-
-    if not needs_update:
-        _needs_reconcile = False
-        config_store.update_state({
-            "last_check_ts": now, "last_ipv4": ipv4, "last_ipv6": ipv6,
-            "last_change_ts": state.get("last_change_ts"),
-        })
-        return
-
-    log.info("IP change detected (v4: %s → %s, v6: %s → %s); updating %d record(s)",
-             old_ipv4, ipv4, old_ipv6, ipv6, len(needs_update))
-
-    try:
-        results = _update_tracked_records(config, needs_update, ipv4, ipv6)
-        _needs_reconcile = False
-    except cf.CloudflareError as exc:
-        _needs_reconcile = True
-        config_store.update_state({
-            "cloudflare_auth_ok": False, "cloudflare_error": exc.message,
-        })
-        _set_alert(config, "cloudflare", exc.message)
-        results = [{"id": "-", "name": "(remaining records skipped)",
-                    "type": "", "ip": "", "ok": False, "message": exc.message}]
-
-    config_store.update_state({
-        "last_check_ts": now, "last_ipv4": ipv4, "last_ipv6": ipv6,
-        "last_change_ts": now,
-    })
+    log.info("IP v4: %s → %s, v6: %s → %s; updated %d of %d record(s)",
+             old_ipv4, ipv4, old_ipv6, ipv6,
+             sum(r["ok"] for r in results), len(results))
+    updates = {"last_check_ts": now, "last_ipv4": ipv4, "last_ipv6": ipv6}
+    if ip_changed:
+        updates["last_change_ts"] = now
+    config_store.update_state(updates)
 
     # Per-family notification gate: an update touching only A records is an
-    # IPv4 event, only AAAA an IPv6 event. Entries without a record type
-    # (e.g. "remaining records skipped" after a Cloudflare failure) always
-    # notify on every channel. If both families are involved, one combined
-    # message goes to the union of their enabled channels.
+    # IPv4 event, only AAAA an IPv6 event. If both families are involved, one
+    # combined message goes to the union of their enabled channels.
     family_channels = {"A": _channels_for(config, "notify_ipv4_changes"),
                        "AAAA": _channels_for(config, "notify_ipv6_changes")}
-    all_channels = {"discord": True, "email": True}
-    channels = _union_channels(
-        *(family_channels.get(r["type"], all_channels) for r in results))
-    if results and any(channels.values()):
+    channels = _union_channels(*(family_channels[r["type"]] for r in results))
+    if any(channels.values()):
+        # Domains that couldn't be (fully) updated have an alert of their own;
+        # name them here too, so "3 succeeded" can't read as "all done".
+        results += [{"id": "-", "name": zones.label(z), "type": "Domain",
+                     "ip": "not updated", "ok": False,
+                     "message": failures[z["id"]].message}
+                    for z in to_check if z["id"] in failures]
         message = build_notification_message(old_ipv4, ipv4, old_ipv6, ipv6, results)
-        notify_status = _notify(config, message, channels=channels)
+        notify_status = _notify(
+            config, message, channels=channels,
+            subject="DDNS: public IP change detected" if ip_changed
+            else "DDNS: DNS records updated")
         config_store.update_state({"notify": notify_status})
 
 
@@ -508,6 +581,7 @@ def poller_loop():
     """Main loop for the poller thread. First cycle is always a full
     reconcile against Cloudflare (the IP may have changed while the service
     was down)."""
+    global _needs_reconcile
     log.info("Poller started")
     first = True
     while not stop_event.is_set():
@@ -515,6 +589,7 @@ def poller_loop():
             run_check_cycle(force_reconcile=first)
         except Exception:
             log.exception("Unexpected error in poll cycle")
+            _needs_reconcile = True
         first = False
 
         config = config_store.get_config()

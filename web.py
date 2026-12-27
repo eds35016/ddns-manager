@@ -30,6 +30,7 @@ import config_store
 import ip_history
 import poller
 import summary
+import zones
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +54,8 @@ TTL_CHOICES = [1, 60, 120, 300, 600, 900, 1800, 3600, 7200, 14400, 28800, 86400]
 FORM_RECORD_TYPES = ["A", "AAAA", "CNAME", "TXT", "MX", "SRV", "CAA"]
 
 HISTORY_PAGE_SIZE = 20
+
+CLOUDFLARE_ID_RE = re.compile(r"[a-f0-9]{32}")  # zone and record IDs
 
 
 def _history_family():
@@ -248,6 +251,26 @@ def _build_record_payload(form):
     return payload, []
 
 
+def _domain_token(form, cfg, zone=None):
+    """Read the token choice from the add/edit domain form.
+
+    Returns (own_token, shared_token, error). own_token is what to store with
+    the domain ("" = use the shared one); shared_token is only set when this
+    token should become the shared one because there is none yet."""
+    token = form.get("api_token", "").strip()
+    if not cfg.get("cloudflare_api_token") and not zone:
+        if not token:
+            return "", None, "Enter a Cloudflare API token."
+        return "", token, None
+    if form.get("token_mode") != "own" and cfg.get("cloudflare_api_token"):
+        return "", None, None
+    # Blank means keep the saved one, as with every other secret.
+    token = token or (zone or {}).get("api_token", "")
+    if not token:
+        return "", None, "Enter the domain's own API token, or use the shared one."
+    return token, None, None
+
+
 def _fmt_cf_error(exc):
     if exc.code:
         return f"Cloudflare error {exc.code}: {exc.message}"
@@ -341,6 +364,20 @@ def create_app():
 
     # --- dashboard --------------------------------------------------------------
 
+    def _tracked_domains(cfg, state):
+        """Status of the tracked records, grouped by domain."""
+        statuses = state.get("records", {})
+        domains = []
+        for zone in zones.tracking(cfg):
+            records = [statuses[rid] for rid in zone["tracked_record_ids"]
+                       if rid in statuses]
+            if records:
+                domains.append({
+                    "name": zones.label(zone),
+                    "records": sorted(records,
+                                      key=lambda r: (r["name"], r["type"]))})
+        return domains
+
     @app.route("/")
     @login_required
     def dashboard():
@@ -351,10 +388,10 @@ def create_app():
             limit=HISTORY_PAGE_SIZE, family=family)
         return render_template(
             "dashboard.html", state=state,
-            tracked_count=len(cfg.get("ddns_tracked_record_ids", [])),
+            tracked_count=zones.tracked_count(cfg),
+            tracked_domains=_tracked_domains(cfg, state),
             poll_interval=cfg.get("poll_interval_seconds", 300),
-            configured=bool(cfg.get("cloudflare_api_token")
-                            and cfg.get("cloudflare_zone_id")),
+            configured=bool(zones.connected(cfg)),
             history=history, history_more=history_more,
             history_family=family,
         )
@@ -412,98 +449,115 @@ def create_app():
 
     # --- DNS records ------------------------------------------------------------
 
+    def _get_zone(zone_id):
+        """(config, domain) for a request about one domain; 404 if unknown."""
+        cfg = config_store.get_config()
+        zone = zones.find(cfg, zone_id)
+        if not zone:
+            abort(404)
+        return cfg, zone
+
+    def _back_to_records(zone_id):
+        return redirect(url_for("records", zone=zone_id))
+
     @app.route("/records")
     @login_required
     def records():
         cfg = config_store.get_config()
-        if not cfg.get("cloudflare_api_token") or not cfg.get("cloudflare_zone_id"):
-            return render_template("records.html", records=None,
-                                   cf_error=None, unconfigured=True,
-                                   tracked_ids=set(), ttl_choices=TTL_CHOICES)
+        domains = zones.connected(cfg)
+        if not domains:
+            return render_template("records.html", records=None, unconfigured=True)
+        zone = zones.find(cfg, request.args.get("zone", ""))
+        if zone not in domains:
+            zone = domains[0]
+        zone_records = cf_error = None
+        token_rejected = False
         try:
-            zone_records = cf.list_dns_records(
-                cfg["cloudflare_api_token"], cfg["cloudflare_zone_id"])
-            cf_error = None
+            zone_records = cf.list_dns_records(zones.token_for(cfg, zone), zone["id"])
+            zones.ensure_name(cfg, zone, zone_records)
         except cf.CloudflareError as exc:
-            zone_records = None
             cf_error = _fmt_cf_error(exc)
+            token_rejected = exc.is_auth_error
         return render_template(
             "records.html", records=zone_records, cf_error=cf_error,
-            unconfigured=False,
-            tracked_ids=set(cfg.get("ddns_tracked_record_ids", [])),
+            token_rejected=token_rejected, unconfigured=False,
+            zone_id=zone["id"], zone_name=zone["name"],
+            zone_label=zones.label(zone),
+            domains=[{"id": z["id"], "label": zones.label(z)} for z in domains],
+            tracked_ids=set(zone["tracked_record_ids"]),
             ttl_choices=TTL_CHOICES,
         )
 
-    @app.route("/records/create", methods=["POST"])
+    @app.route("/records/<zone_id>/create", methods=["POST"])
     @login_required
-    def records_create():
+    def records_create(zone_id):
+        cfg, zone = _get_zone(zone_id)
         payload, errors = _build_record_payload(request.form)
         if errors:
             for e in errors:
                 flash(e, "error")
-            return redirect(url_for("records"))
-        cfg = config_store.get_config()
+            return _back_to_records(zone_id)
         try:
             record = cf.create_dns_record(
-                cfg["cloudflare_api_token"], cfg["cloudflare_zone_id"], payload)
+                zones.token_for(cfg, zone), zone_id, payload)
             flash(f"Created {record['type']} record {record['name']}.", "success")
         except cf.CloudflareError as exc:
             flash(f"Create failed — {_fmt_cf_error(exc)}", "error")
-        return redirect(url_for("records"))
+        return _back_to_records(zone_id)
 
-    @app.route("/records/<record_id>/update", methods=["POST"])
+    @app.route("/records/<zone_id>/<record_id>/update", methods=["POST"])
     @login_required
-    def records_update(record_id):
-        if not re.fullmatch(r"[a-f0-9]{32}", record_id):
+    def records_update(zone_id, record_id):
+        cfg, zone = _get_zone(zone_id)
+        if not CLOUDFLARE_ID_RE.fullmatch(record_id):
             abort(404)
         payload, errors = _build_record_payload(request.form)
         if errors:
             for e in errors:
                 flash(e, "error")
-            return redirect(url_for("records"))
-        cfg = config_store.get_config()
+            return _back_to_records(zone_id)
         try:
             record = cf.update_dns_record_full(
-                cfg["cloudflare_api_token"], cfg["cloudflare_zone_id"],
-                record_id, payload)
+                zones.token_for(cfg, zone), zone_id, record_id, payload)
             flash(f"Updated {record['type']} record {record['name']}.", "success")
         except cf.CloudflareError as exc:
             flash(f"Update failed — {_fmt_cf_error(exc)}", "error")
-        return redirect(url_for("records"))
+        return _back_to_records(zone_id)
 
-    @app.route("/records/<record_id>/delete", methods=["POST"])
+    @app.route("/records/<zone_id>/<record_id>/delete", methods=["POST"])
     @login_required
-    def records_delete(record_id):
-        if not re.fullmatch(r"[a-f0-9]{32}", record_id):
+    def records_delete(zone_id, record_id):
+        cfg, zone = _get_zone(zone_id)
+        if not CLOUDFLARE_ID_RE.fullmatch(record_id):
             abort(404)
-        cfg = config_store.get_config()
         try:
-            cf.delete_dns_record(
-                cfg["cloudflare_api_token"], cfg["cloudflare_zone_id"], record_id)
-            tracked = [r for r in cfg.get("ddns_tracked_record_ids", [])
-                       if r != record_id]
-            config_store.update_config({"ddns_tracked_record_ids": tracked})
+            cf.delete_dns_record(zones.token_for(cfg, zone), zone_id, record_id)
+            _set_tracked(zone_id, record_id, False)
             flash("Record deleted.", "success")
         except cf.CloudflareError as exc:
             flash(f"Delete failed — {_fmt_cf_error(exc)}", "error")
-        return redirect(url_for("records"))
+        return _back_to_records(zone_id)
 
-    @app.route("/records/<record_id>/toggle-ddns", methods=["POST"])
+    @app.route("/records/<zone_id>/<record_id>/toggle-ddns", methods=["POST"])
     @login_required
-    def records_toggle_ddns(record_id):
-        if not re.fullmatch(r"[a-f0-9]{32}", record_id):
+    def records_toggle_ddns(zone_id, record_id):
+        _, zone = _get_zone(zone_id)
+        if not CLOUDFLARE_ID_RE.fullmatch(record_id):
             abort(404)
-        cfg = config_store.get_config()
-        tracked = list(cfg.get("ddns_tracked_record_ids", []))
-        if record_id in tracked:
-            tracked.remove(record_id)
-            flash("Record removed from DDNS auto-update.", "success")
-        else:
-            tracked.append(record_id)
-            flash("Record will now be kept updated with your public IP.", "success")
-        config_store.update_config({"ddns_tracked_record_ids": tracked})
+        track = record_id not in zone["tracked_record_ids"]
+        _set_tracked(zone_id, record_id, track)
+        flash("Record will now be kept updated with your public IP." if track
+              else "Record removed from DDNS auto-update.", "success")
         poller.request_reconcile()
-        return redirect(url_for("records"))
+        return _back_to_records(zone_id)
+
+    def _set_tracked(zone_id, record_id, track):
+        def edit(managed):
+            for z in managed:
+                if z["id"] == zone_id:
+                    ids = [r for r in z["tracked_record_ids"] if r != record_id]
+                    z["tracked_record_ids"] = ids + [record_id] if track else ids
+        config_store.edit_zones(edit)
 
     # --- settings ---------------------------------------------------------------
 
@@ -529,9 +583,15 @@ def create_app():
     @login_required
     def settings():
         cfg = config_store.get_config()
+        alerts = config_store.get_state().get("alerts", {})
         return render_template(
             "settings.html",
             cfg=cfg,
+            domains=[{"id": z["id"], "name": z["name"], "label": zones.label(z),
+                      "tracked": len(z["tracked_record_ids"]),
+                      "own_token": bool(z.get("api_token")),
+                      "failing": bool(alerts.get(f"cloudflare:{z['id']}"))}
+                     for z in zones.all_zones(cfg)],
             has_token=bool(cfg.get("cloudflare_api_token")),
             webhooks=[{"masked": _mask_webhook(w["url"]),
                        "ping_user_ids": ", ".join(w.get("ping_user_ids", []))}
@@ -555,12 +615,6 @@ def create_app():
                               errors, 60, 86400)
         if interval is not None:
             changes["poll_interval_seconds"] = interval
-
-        zone_id = form.get("cloudflare_zone_id", "").strip()
-        if zone_id and not re.fullmatch(r"[a-f0-9]{32}", zone_id):
-            errors.append("Zone ID should be the 32-character hex ID from the Cloudflare dashboard.")
-        else:
-            changes["cloudflare_zone_id"] = zone_id
 
         # Secrets: blank means keep the existing value.
         token = form.get("cloudflare_api_token", "").strip()
@@ -676,6 +730,85 @@ def create_app():
             flash("Settings saved — changes take effect immediately.", "success")
         return redirect(url_for("settings"))
 
+    # Domains save on their own, separately from the big settings form.
+
+    @app.route("/settings/domains/add", methods=["POST"])
+    @login_required
+    def settings_domain_add():
+        cfg = config_store.get_config()
+        name = request.form.get("name", "").strip().lower().rstrip(".")
+        zone_id = request.form.get("zone_id", "").strip().lower()
+        own_token, shared_token, error = _domain_token(request.form, cfg)
+        if not _valid_hostname(name) or "." not in name:
+            error = "Domain must look like example.com."
+        elif not CLOUDFLARE_ID_RE.fullmatch(zone_id):
+            error = "Zone ID should be the 32-character hex ID from the Cloudflare dashboard."
+        elif zones.find(cfg, zone_id):
+            error = f"{zones.label(zones.find(cfg, zone_id))} already uses that Zone ID."
+        if error:
+            flash(error, "error")
+            return redirect(url_for("settings"))
+
+        # Catch a Zone ID copied from the wrong domain. Anything else that
+        # goes wrong here (token doesn't cover it yet, Cloudflare is down) is
+        # shown on the records page, where it stays visible until it's fixed.
+        token = own_token or shared_token or cfg["cloudflare_api_token"]
+        try:
+            actual = zones.lookup_name(
+                token, zone_id, cf.list_dns_records(token, zone_id))
+        except cf.CloudflareError:
+            actual = ""
+        if actual and not zones.owns(name, actual):
+            flash(f"That Zone ID belongs to {actual}, not {name}.", "error")
+            return redirect(url_for("settings"))
+
+        if shared_token:
+            config_store.update_config({"cloudflare_api_token": shared_token})
+
+        def edit(managed):
+            if all(z["id"] != zone_id for z in managed):
+                managed.append({"id": zone_id, "name": name,
+                                "api_token": own_token,
+                                "tracked_record_ids": []})
+        config_store.edit_zones(edit)
+        flash(f"Added {name}. Turn on DDNS for the records that should follow "
+              f"your public IP.", "success")
+        return _back_to_records(zone_id)
+
+    @app.route("/settings/domains/<zone_id>/update", methods=["POST"])
+    @login_required
+    def settings_domain_update(zone_id):
+        cfg, zone = _get_zone(zone_id)
+        name = request.form.get("name", "").strip().lower().rstrip(".")
+        own_token, _, error = _domain_token(request.form, cfg, zone)
+        if not _valid_hostname(name) or "." not in name:
+            error = "Domain must look like example.com."
+        if error:
+            flash(error, "error")
+            return redirect(url_for("settings"))
+
+        def edit(managed):
+            for z in managed:
+                if z["id"] == zone_id:
+                    z.update(name=name, api_token=own_token)
+        config_store.edit_zones(edit)
+        poller.request_reconcile()
+        flash(f"Saved {name}.", "success")
+        return redirect(url_for("settings"))
+
+    @app.route("/settings/domains/<zone_id>/remove", methods=["POST"])
+    @login_required
+    def settings_domain_remove(zone_id):
+        _, zone = _get_zone(zone_id)
+
+        def edit(managed):
+            managed[:] = [z for z in managed if z["id"] != zone_id]
+        config_store.edit_zones(edit)
+        poller.request_reconcile()
+        flash(f"Removed {zones.label(zone)}. Its DNS records in Cloudflare "
+              f"are unchanged.", "success")
+        return redirect(url_for("settings"))
+
     @app.route("/settings/password", methods=["POST"])
     @login_required
     def settings_password():
@@ -700,20 +833,21 @@ def create_app():
     @login_required
     def settings_test_connection():
         cfg = config_store.get_config()
-        if not cfg.get("cloudflare_api_token"):
-            flash("Add your Cloudflare API token first.", "error")
-            return redirect(url_for("settings"))
-        try:
-            status = cf.verify_token(cfg["cloudflare_api_token"])
-            if cfg.get("cloudflare_zone_id"):
-                records = cf.list_dns_records(
-                    cfg["cloudflare_api_token"], cfg["cloudflare_zone_id"])
-                flash(f"Connection OK — token is {status}, zone has "
-                      f"{len(records)} DNS record(s).", "success")
-            else:
-                flash(f"Token is {status}, but no Zone ID is set yet.", "success")
-        except cf.CloudflareError as exc:
-            flash(f"Connection failed — {_fmt_cf_error(exc)}", "error")
+        domains = zones.connected(cfg)
+        if not domains:
+            flash("Add a domain first.", "error")
+        verified = {}  # token -> status, so a shared token is checked once
+        for zone in domains:
+            token = zones.token_for(cfg, zone)
+            try:
+                if token not in verified:
+                    verified[token] = cf.verify_token(token)
+                records = cf.list_dns_records(token, zone["id"])
+                flash(f"{zones.label(zone)}: connection OK — token is "
+                      f"{verified[token]}, {len(records)} DNS record(s).", "success")
+            except cf.CloudflareError as exc:
+                flash(f"{zones.label(zone)}: connection failed — "
+                      f"{_fmt_cf_error(exc)}", "error")
         return redirect(url_for("settings"))
 
     return app

@@ -3,28 +3,64 @@
 {% block content %}
 <div class="page-head"><h1>Settings</h1></div>
 
+<section class="card">
+  <div class="card-head">
+    <h2>Domains</h2>
+    <button type="button" class="btn btn-secondary btn-sm" data-modal-open="domain-modal">Add domain</button>
+  </div>
+  {% if domains %}
+  <ul class="domain-list">
+    {% for d in domains %}
+    <li>
+      <div class="domain-info">
+        <a class="domain-name" href="{{ url_for('records', zone=d.id) }}">{{ d.label }}</a>
+        <span class="mono muted domain-id">{{ d.id }}</span>
+      </div>
+      {% if d.failing %}<span class="chip chip-err">not reachable</span>{% endif %}
+      {% if d.own_token %}<span class="chip">own token</span>{% endif %}
+      <span class="chip {{ 'chip-ok' if d.tracked }}">{{ d.tracked }} auto-updated</span>
+      <span class="domain-actions">
+        <button type="button" class="icon-btn domain-edit-btn" title="Edit domain"
+                data-domain='{{ {"name": d.name, "zone_id": d.id, "own_token": d.own_token}|tojson }}'
+                data-update-action="{{ url_for('settings_domain_update', zone_id=d.id) }}">
+          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M17 3l4 4L8 20l-5 1 1-5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+          <span class="visually-hidden">Edit {{ d.label }}</span>
+        </button>
+        <form method="post" action="{{ url_for('settings_domain_remove', zone_id=d.id) }}" class="delete-form"
+              data-record-desc="{{ d.label }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="icon-btn icon-btn-danger" title="Remove domain">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span class="visually-hidden">Remove {{ d.label }}</span>
+          </button>
+        </form>
+      </span>
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="muted">Optional — without a domain the service runs in notification-only mode:
+  IP changes still trigger Discord/email alerts, but no DNS records are managed or updated.</p>
+  {% endif %}
+</section>
+
 <form method="post" action="{{ url_for('settings_save') }}" class="stack">
   <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 
+  {% if domains or has_token %}
   <section class="card">
     <h2>Cloudflare</h2>
-    <p class="muted">Optional — leave both fields blank to run in notification-only mode:
-    IP changes still trigger Discord/email alerts, but no DNS records are managed or updated.</p>
     <div class="field">
-      <label for="cf-token">API token</label>
+      <label for="cf-token">Shared API token</label>
       <div class="input-reveal">
         <input id="cf-token" name="cloudflare_api_token" type="password" autocomplete="new-password"
                placeholder="{{ '•••••••• saved — enter a new token to replace' if has_token else 'Paste your Cloudflare API token' }}">
         <button type="button" class="reveal-toggle" data-reveal="cf-token" aria-label="Show token">👁</button>
       </div>
-      <p class="field-hint">Create a token scoped to <strong>Zone → DNS → Edit</strong> for your zone only. Leave blank to keep the saved token.</p>
-    </div>
-    <div class="field">
-      <label for="cf-zone">Zone ID</label>
-      <input id="cf-zone" name="cloudflare_zone_id" type="text" class="mono"
-             value="{{ cfg.cloudflare_zone_id }}" placeholder="32-character hex ID from the zone's Overview page">
+      <p class="field-hint">Used for every domain without a token of its own. It needs <strong>Zone → DNS → Edit</strong>, with each of those domains listed under <strong>Zone Resources</strong>. Leave blank to keep the saved token.</p>
     </div>
   </section>
+  {% endif %}
 
   <section class="card">
     <h2>IP monitoring</h2>
@@ -189,7 +225,7 @@
 
 <section class="card">
   <h2>Connection test</h2>
-  <p class="muted">Verifies your API token and counts the records in your zone.</p>
+  <p class="muted">Checks the API token of every domain and counts its records.</p>
   <form method="post" action="{{ url_for('settings_test_connection') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <button type="submit" class="btn btn-secondary">Test Cloudflare connection</button>
@@ -224,4 +260,69 @@
   Changing the bind address or port requires editing <span class="mono">config.json</span> and restarting the service —
   everything else on this page applies live. Never port-forward this GUI to the internet.</p>
 </section>
+
+<!-- Add / edit domain modal -->
+<div class="modal-backdrop" id="domain-modal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="domain-modal-title">
+    <div class="modal-head">
+      <h2 id="domain-modal-title">Add domain</h2>
+      <button type="button" class="icon-btn" data-modal-close aria-label="Close">✕</button>
+    </div>
+    <form method="post" action="{{ url_for('settings_domain_add') }}" id="domain-form" class="stack"
+          data-create-action="{{ url_for('settings_domain_add') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+      <div class="field">
+        <label for="domain-name">Domain</label>
+        <input id="domain-name" name="name" type="text" placeholder="example.com" autocapitalize="none" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label for="domain-zone">Zone ID</label>
+        <input id="domain-zone" name="zone_id" type="text" class="mono" maxlength="32" autocomplete="off" spellcheck="false"
+               placeholder="32-character hex ID" required>
+        <p class="field-hint">In Cloudflare: your domain → <strong>Overview</strong> → <strong>Zone ID</strong> in the right-hand column.</p>
+      </div>
+      {% if has_token %}
+      <div class="field">
+        <label for="domain-token-mode">API token</label>
+        <select id="domain-token-mode" name="token_mode">
+          <option value="shared">Use the shared token</option>
+          <option value="own">Use a token of its own</option>
+        </select>
+        <p class="field-hint" data-token-mode="shared">The shared token must cover this domain: in Cloudflare, add it under the token's <strong>Zone Resources</strong>.</p>
+      </div>
+      {% endif %}
+      <div class="field" data-token-mode="own">
+        <label for="domain-token">{{ 'Token for this domain' if has_token else 'API token' }}</label>
+        <div class="input-reveal">
+          <input id="domain-token" name="api_token" type="password" autocomplete="new-password"
+                 placeholder="Paste a Cloudflare API token">
+          <button type="button" class="reveal-toggle" data-reveal="domain-token" aria-label="Show token">👁</button>
+        </div>
+        <p class="field-hint">Create it with the <strong>Edit zone DNS</strong> template.{% if not has_token %} Domains you add later can share it.{% endif %}</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+        <button type="submit" class="btn btn-primary">
+          <span class="btn-label">Add domain</span>
+          <span class="spinner" hidden aria-hidden="true"></span>
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Remove domain confirmation modal -->
+<div class="modal-backdrop" id="delete-modal" hidden>
+  <div class="modal modal-sm" role="alertdialog" aria-modal="true" aria-labelledby="delete-modal-title">
+    <div class="modal-head">
+      <h2 id="delete-modal-title">Remove domain?</h2>
+      <button type="button" class="icon-btn" data-modal-close aria-label="Close">✕</button>
+    </div>
+    <p>Stop managing <strong id="delete-desc"></strong> here? Its records stop being auto-updated, and if you add it back you'll need to turn DDNS on for them again. Nothing changes in Cloudflare.</p>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-secondary" data-modal-close>Cancel</button>
+      <button type="button" class="btn btn-danger" id="confirm-delete-btn">Remove</button>
+    </div>
+  </div>
+</div>
 {% endblock %}
