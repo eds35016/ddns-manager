@@ -6,9 +6,15 @@
   "bind_host": "0.0.0.0",
   "bind_port": 8080,
   "poll_interval_seconds": 300,
-  "cloudflare_api_token": "(set via the web GUI — token scoped to Zone / DNS / Edit; leave blank for notification-only mode)",
-  "cloudflare_zone_id": "(32-char hex ID from the Cloudflare zone Overview page)",
-  "ddns_tracked_record_ids": ["(Cloudflare record IDs toggled on in the DNS Records page)"],
+  "cloudflare_api_token": "(set via the web GUI — token scoped to Zone / DNS / Edit, shared by all domains below without their own)",
+  "cloudflare_zones": [
+    {
+      "id": "(32-char hex Zone ID from the domain's Cloudflare Overview page)",
+      "name": "example.com",
+      "api_token": "(optional — only if the shared token doesn't cover this domain)",
+      "tracked_record_ids": ["(Cloudflare record IDs toggled on in the DNS Records page)"]
+    }
+  ],
   "discord_webhook_urls": [
     {"url": "https://discord.com/api/webhooks/...", "ping_user_ids": ["123456789012345678"]},
     {"url": "https://discord.com/api/webhooks/... (every webhook gets each notification)", "ping_user_ids": []}

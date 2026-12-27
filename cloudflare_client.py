@@ -79,6 +79,10 @@ def verify_token(api_token):
     return body["result"].get("status", "unknown")
 
 
+def get_zone(api_token, zone_id):
+    return _request("GET", f"/zones/{zone_id}", api_token)["result"]
+
+
 def list_dns_records(api_token, zone_id):
     """Return every DNS record in the zone, following pagination."""
     records = []

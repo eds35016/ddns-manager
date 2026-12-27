@@ -8,19 +8,31 @@
   {% endif %}
 </div>
 
+{% if domains|length > 1 %}
+<nav class="filter-tabs domain-tabs" aria-label="Domains">
+  {% for d in domains %}
+  <a href="{{ url_for('records', zone=d.id) }}" {% if d.id == zone_id %}class="active" aria-current="page"{% endif %}>{{ d.label }}</a>
+  {% endfor %}
+</nav>
+{% endif %}
+
 {% if unconfigured %}
 <div class="card empty-state empty-state-lg">
   <h2>Connect Cloudflare to get started</h2>
-  <p class="muted">Add your API token and Zone ID and your zone's records will appear here.</p>
+  <p class="muted">Add a domain with its Zone ID and your API token, and its records will appear here.</p>
   <a class="btn btn-primary" href="{{ url_for('settings') }}">Open Settings</a>
 </div>
 
 {% elif cf_error %}
 <div class="card error-panel">
-  <h2>Couldn't load records from Cloudflare</h2>
+  <h2>Couldn't load records for {{ zone_label }}</h2>
   <p class="mono error-detail">{{ cf_error }}</p>
+  {% if token_rejected %}
+  <p class="muted">The API token probably doesn't cover this domain. In Cloudflare, edit the token and add
+  {{ zone_label }} under <strong>Zone Resources</strong> — or give the domain a token of its own in Settings.</p>
+  {% endif %}
   <div class="error-actions">
-    <a class="btn btn-primary" href="{{ url_for('records') }}">Retry</a>
+    <a class="btn btn-primary" href="{{ url_for('records', zone=zone_id) }}">Retry</a>
     <a class="btn btn-secondary" href="{{ url_for('settings') }}">Check settings</a>
   </div>
 </div>
@@ -28,7 +40,7 @@
 {% elif not records %}
 <div class="card empty-state empty-state-lg">
   <h2>No DNS records yet</h2>
-  <p class="muted">This zone has no records. Create your first one.</p>
+  <p class="muted">{{ zone_label }} has no records. Create the first one.</p>
   <button type="button" class="btn btn-primary" data-modal-open="record-modal">Add record</button>
 </div>
 
@@ -72,7 +84,7 @@
           </td>
           <td data-col="DDNS" class="td-center">
             {% if r.type in ('A', 'AAAA') %}
-            <form method="post" action="{{ url_for('records_toggle_ddns', record_id=r.id) }}">
+            <form method="post" action="{{ url_for('records_toggle_ddns', zone_id=zone_id, record_id=r.id) }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="ddns-toggle {{ 'on' if r.id in tracked_ids }}" role="switch"
                       aria-checked="{{ 'true' if r.id in tracked_ids else 'false' }}"
@@ -84,6 +96,7 @@
           </td>
           <td data-col="" class="td-actions">
             <button type="button" class="icon-btn edit-btn" title="Edit record"
+                    data-update-action="{{ url_for('records_update', zone_id=zone_id, record_id=r.id) }}"
                     data-record='{{ {"id": r.id, "type": r.type, "name": r.name,
                                      "content": r.content, "ttl": r.ttl,
                                      "proxied": r.proxied,
@@ -92,7 +105,7 @@
               <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M17 3l4 4L8 20l-5 1 1-5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
               <span class="visually-hidden">Edit {{ r.type }} {{ r.name }}</span>
             </button>
-            <form method="post" action="{{ url_for('records_delete', record_id=r.id) }}" class="delete-form"
+            <form method="post" action="{{ url_for('records_delete', zone_id=zone_id, record_id=r.id) }}" class="delete-form"
                   data-record-desc="{{ r.type }} record {{ r.name }}">
               <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit" class="icon-btn icon-btn-danger" title="Delete record">
@@ -120,8 +133,8 @@
       <h2 id="record-modal-title">Add record</h2>
       <button type="button" class="icon-btn" data-modal-close aria-label="Close">✕</button>
     </div>
-    <form method="post" action="{{ url_for('records_create') }}" id="record-form" class="stack"
-          data-create-action="{{ url_for('records_create') }}">
+    <form method="post" action="{{ url_for('records_create', zone_id=zone_id) }}" id="record-form" class="stack"
+          data-create-action="{{ url_for('records_create', zone_id=zone_id) }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="field-row">
         <div class="field">
@@ -135,7 +148,7 @@
         </div>
         <div class="field field-grow">
           <label for="rec-name">Name</label>
-          <input id="rec-name" name="name" type="text" placeholder="home.example.com" required>
+          <input id="rec-name" name="name" type="text" placeholder="home.{{ zone_name or 'example.com' }}" required>
         </div>
       </div>
 

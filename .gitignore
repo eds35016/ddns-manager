@@ -1,6 +1,7 @@
 # Runtime files — created on first run, hold secrets and per-install state.
 # Never commit these; see config.example.json for the shape.
 config.json
+config.json.*
 state.json
 *.json.tmp
 # history.db* also covers SQLite sidecar files (history.db-journal, -wal,

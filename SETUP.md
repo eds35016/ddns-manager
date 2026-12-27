@@ -5,9 +5,9 @@ A single service, meant to run on any always-on Linux box on your home network (
 1. **Monitors your public IP** (IPv4 and IPv6) on a schedule you choose, keeping a full history of past addresses and when each was active (SQLite, browsable on the dashboard, exportable as CSV).
 2. **Updates Cloudflare DNS records** you've flagged for auto-update whenever the IP changes.
 3. **Notifies you via Discord and email** (multiple webhooks / recipients supported), including whether each DNS update succeeded — plus a one-time alert if the service itself runs into trouble (IP lookup failing, Cloudflare unreachable) and a notice when it recovers. Each notification type can be sent to Discord, email, both, or neither. An optional **scheduled summary** (daily / weekly / bi-weekly / monthly at a time you pick) recaps the period's IP changes and doubles as a proof-of-life signal that the service is still running.
-4. **Hosts a local web GUI** on your LAN for managing *all* your Cloudflare DNS records (create/edit/delete any type, proxied or not) and for changing every setting live — no service restart needed.
+4. **Hosts a local web GUI** on your LAN for managing *all* your Cloudflare DNS records, across as many domains as you like (create/edit/delete any type, proxied or not) and for changing every setting live — no service restart needed.
 
-Cloudflare is **optional**: leave the token/Zone ID blank and the service runs in **notification-only mode** — IP changes are still detected and announced via Discord/email, they just don't update any DNS records. You can add Cloudflare later at any time from Settings.
+Cloudflare is **optional**: add no domain and the service runs in **notification-only mode** — IP changes are still detected and announced via Discord/email, they just don't update any DNS records. You can add Cloudflare later at any time from Settings.
 
 ---
 
@@ -18,7 +18,7 @@ One Python process, two parts:
 - A **poller thread** wakes every *N* seconds (default 300), fetches your public IPv4/IPv6, and — if anything changed — PATCHes each tracked record's content in Cloudflare, then sends one combined summary to Discord and email. The first check after every startup is a **full reconcile**: it compares the actual record contents in Cloudflare against your current IP, so an IP change that happened while the Pi was off is caught immediately.
 - A **web server** (Waitress + Flask) serving the GUI on your LAN. Saving settings or toggling a record wakes the poller instantly, which is why changes apply without restarting.
 
-If your Cloudflare token ever becomes invalid, the service **keeps running** — the dashboard shows a persistent error banner, you paste a new token into Settings, and it recovers on the next cycle automatically.
+If your Cloudflare token ever becomes invalid, the service **keeps running** — the dashboard shows a persistent error banner, you paste a new token into Settings, and it recovers on the next cycle automatically. With several domains, each one is checked on its own: a failing domain is retried every cycle while the others stay up to date.
 
 ### Files
 
@@ -46,9 +46,8 @@ You normally never edit this file — everything except the bind address/port is
 | `session_secret`                           | Signs session cookies                                                                                      | generated              |
 | `bind_host` / `bind_port`                | Where the GUI listens (restart to change)                                                                  | `0.0.0.0` / `8080` |
 | `poll_interval_seconds`                    | IP check interval (60–86400)                                                                              | `300`                |
-| `cloudflare_api_token`                     | API token, scope**Zone → DNS → Edit** (optional — blank = notification-only mode)                 | —                     |
-| `cloudflare_zone_id`                       | 32-char hex zone ID (optional — blank = notification-only mode)                                           | —                     |
-| `ddns_tracked_record_ids`                  | Record IDs auto-updated with your IP                                                                       | `[]`                 |
+| `cloudflare_api_token`                     | API token, scope **Zone → DNS → Edit**, shared by every domain without its own                            | —                     |
+| `cloudflare_zones`                         | Managed domains: a list of `{id, name, api_token, tracked_record_ids}` — the 32-char hex zone ID, the domain name, an optional token of its own, and the record IDs auto-updated with your IP. Empty = notification-only mode | `[]`                 |
 | `discord_webhook_urls`                     | List of `{url, ping_user_ids}` — each webhook gets every notification, optionally @-mentioning its own list of Discord user IDs | `[]`                 |
 | `smtp.*`                                   | Email: host, port, security (`starttls`/`ssl`/`none`), username, password, from, `to_addrs` (list) | port 587 starttls      |
 | `notify_ipv4_changes` / `notify_ipv6_changes` | Alert on IPv4 / IPv6 changes, per channel: `{"discord": bool, "email": bool}`. DNS records are still updated when off — these only silence the alerts. Older single-boolean values (and the even older `notifications_enabled` key) migrate automatically | both `true`      |
@@ -62,9 +61,9 @@ You normally never edit this file — everything except the bind address/port is
 1. **Create a scoped API token** (do *not* use the Global API Key):
    - Cloudflare dashboard → profile icon → **My Profile → API Tokens → Create Token**.
    - Use the **Edit zone DNS** template.
-   - Under *Zone Resources*, pick **Include → Specific zone → your domain**.
+   - Under *Zone Resources*, pick **Include → Specific zone → your domain**. For several domains, use **Add more** to list each one — they can all share this token.
    - Create it and copy the token — it's shown only once.
-2. **Copy your Zone ID**: dashboard → your domain → **Overview** page → right-hand column → *Zone ID* (32 hex characters).
+2. **Copy the Zone ID** of each domain: dashboard → your domain → **Overview** page → right-hand column → *Zone ID* (32 hex characters).
 3. That's all — record management itself happens in this app's GUI once it's running.
 
 **Tips for your records** (from the GUI later):
@@ -131,10 +130,14 @@ sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
 
 **Updating later**: `cd /opt/ddns-manager && sudo git pull && sudo venv/bin/pip install -r requirements.txt && sudo systemctl restart ddns-manager`. Your `config.json`/`state.json` aren't tracked by git (see `.gitignore`), so pulling never touches your settings.
 
+**Updating from a single-domain version** (one that had a *Zone ID* field in Settings) needs nothing extra: on the first start your domain, its token and its auto-updated records become the first entry under **Settings → Domains**, and everything else stays as it was. The previous file is kept next to it as `config.json.single-domain.bak`. To go back to the older version, stop the service, check out that version, copy the backup over `config.json` and start it again.
+
+**Adding a domain later**: in Cloudflare, edit the existing token (**My Profile → API Tokens → ⋯ → Edit**) and add the domain under *Zone Resources* — the token itself stays the same. Then use **Settings → Domains → Add domain**. A domain in another Cloudflare account can be given a token of its own there.
+
 Then from any device on your LAN, open **`http://<host-ip>:8080`**, log in, and:
 
 1. **Change the admin password** (Settings → Change admin password). The generated one was printed to the journal, so rotate it right away.
-2. Enter the **Cloudflare token + Zone ID**, hit **Test Cloudflare connection**.
+2. Under **Domains**, hit **Add domain** and enter its name, Zone ID and API token. Repeat for further domains, then hit **Test Cloudflare connection**.
 3. Add your **Discord webhook(s)** and **SMTP** details, save.
 4. Open **DNS Records**, flip the **DDNS toggle** on each A/AAAA record that should follow your home IP.
 5. Back on the **Dashboard**, hit **Check now** and watch the records update.
@@ -157,7 +160,7 @@ DDNS only keeps your hostnames pointed at the current IP. On your router you sti
 | Symptom                                                   | Likely cause / fix                                                                                                        |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | Dashboard banner:*Cloudflare authentication failed*     | Token expired/mis-scoped. Create a new**Zone → DNS → Edit** token, paste into Settings — recovers automatically. |
-| *Test connection* fails with error 9109/10000           | Token doesn't cover this zone. Check the token's Zone Resources.                                                          |
+| *Test connection* fails with error 9109/10000           | Token doesn't cover that domain. Add it under the token's Zone Resources, or give the domain its own token in Settings.   |
 | Records page:*Couldn't load records* with an error code | The panel shows Cloudflare's own message — usually zone ID typo (must be the 32-char hex ID, not the domain name).       |
 | Discord shows`failed: 401/404` on the dashboard         | Webhook was deleted or the URL is truncated. Create a new webhook.                                                        |
 | Email`failed: authentication`                           | Wrong username/password, or the provider wants an app password. Also check 587↔STARTTLS vs 465↔SSL pairing.             |

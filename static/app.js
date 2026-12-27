@@ -90,6 +90,7 @@
       if (opener.id === "add-record-btn" || opener.getAttribute("data-modal-open") === "record-modal") {
         prepareRecordForm(null);
       }
+      if (opener.getAttribute("data-modal-open") === "domain-modal") prepareDomainForm(null);
       openModal(opener.getAttribute("data-modal-open"));
       return;
     }
@@ -157,7 +158,7 @@
     updateTypeFields();
   }
 
-  function prepareRecordForm(record) {
+  function prepareRecordForm(record, updateAction) {
     if (!recordForm) return;
     recordForm.reset();
     var title = document.getElementById("record-modal-title");
@@ -172,7 +173,7 @@
       return;
     }
 
-    recordForm.action = "/records/" + record.id + "/update";
+    recordForm.action = updateAction;
     if (title) title.textContent = "Edit " + record.type + " record";
     if (submitLabel) submitLabel.textContent = "Save changes";
 
@@ -232,19 +233,68 @@
       var record;
       try { record = JSON.parse(btn.getAttribute("data-record")); }
       catch (e) { return; }
-      prepareRecordForm(record);
+      prepareRecordForm(record, btn.getAttribute("data-update-action"));
       openModal("record-modal");
     });
   });
 
-  if (recordForm) {
-    recordForm.addEventListener("submit", function () {
-      var btn = document.getElementById("record-submit");
+  function showBusyOnSubmit(form) {
+    form.addEventListener("submit", function () {
+      var btn = form.querySelector('button[type="submit"]');
       if (btn) {
         btn.disabled = true;
         var spin = btn.querySelector(".spinner");
         if (spin) spin.hidden = false;
       }
+    });
+  }
+  if (recordForm) showBusyOnSubmit(recordForm);
+
+  /* ------------------------ domain form (add/edit) ----------------------- */
+
+  var domainForm = document.getElementById("domain-form");
+  var tokenMode = document.getElementById("domain-token-mode");
+  var editedDomain = null;
+
+  // Without a shared token there's no choice to make: the field always shows.
+  function updateTokenField() {
+    var mode = tokenMode ? tokenMode.value : "own";
+    domainForm.querySelectorAll("[data-token-mode]").forEach(function (el) {
+      el.hidden = el.getAttribute("data-token-mode") !== mode;
+    });
+    var saved = !!(editedDomain && editedDomain.own_token);
+    var token = document.getElementById("domain-token");
+    token.required = mode === "own" && !saved;
+    token.placeholder = saved
+      ? "•••••••• saved — enter a new token to replace" : "Paste a Cloudflare API token";
+  }
+
+  function prepareDomainForm(domain, updateAction) {
+    if (!domainForm) return;
+    domainForm.reset();
+    editedDomain = domain;
+    domainForm.action = domain ? updateAction : domainForm.getAttribute("data-create-action");
+    setText("domain-modal-title", domain ? "Edit domain" : "Add domain");
+    domainForm.querySelector(".btn-label").textContent = domain ? "Save changes" : "Add domain";
+    // A different Zone ID is a different domain — remove this one and add that.
+    document.getElementById("domain-zone").disabled = !!domain;
+    if (domain) {
+      setValue("domain-name", domain.name);
+      setValue("domain-zone", domain.zone_id);
+      if (tokenMode) tokenMode.value = domain.own_token ? "own" : "shared";
+    }
+    updateTokenField();
+  }
+
+  if (domainForm) {
+    if (tokenMode) tokenMode.addEventListener("change", updateTokenField);
+    showBusyOnSubmit(domainForm);
+    document.querySelectorAll(".domain-edit-btn").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        prepareDomainForm(JSON.parse(btn.getAttribute("data-domain")),
+                          btn.getAttribute("data-update-action"));
+        openModal("domain-modal");
+      });
     });
   }
 
